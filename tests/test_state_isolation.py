@@ -2,9 +2,9 @@
 Regression and State Isolation Test Suite for Oralyze AI.
 Enforces Section 8 of Fix Prompt v4:
 - Zero banned hardcoding in codebase
-- 4-state grading (no_answer for <5 words, correct >= 7, partial 4-6.9, wrong < 4)
+- no_answer for transcripts under two tokens and key-concept-based scoring otherwise
 - Hindi/Hinglish technical token mapping in grading
-- Lenient fallback floor for 25+ words with >=2 stems
+- No length-only or partial-token grading bonuses
 - Scorecard arithmetic: row average equals shown average within 0.05, no_answer excluded
 - State isolation: Q1 answer does not leak into Q2
 """
@@ -43,8 +43,8 @@ class TestStateIsolationAndPromptFidelity(unittest.TestCase):
             f"Fix C violation: '{banned}' is still hardcoded in the codebase:\n" + "\n".join(dbms_matches)
         )
 
-    def test_grading_four_states_no_answer(self):
-        """Fix B invariant: transcripts with fewer than 5 words must be 'no_answer', not 'incorrect' or 'wrong'."""
+    def test_empty_transcript_is_no_answer(self):
+        """An empty transcript must produce 'no_answer', not 'incorrect' or 'wrong'."""
         question = {
             "qid": "q_test_1",
             "text": "What is an index in a database?",
@@ -56,7 +56,7 @@ class TestStateIsolationAndPromptFidelity(unittest.TestCase):
         self.assertTrue(result.get("no_answer"), "no_answer flag must be True")
 
     def test_grading_hinglish_and_three_verdicts(self):
-        """Fix B invariant: Hindi/Hinglish token match must score >= 6.0 and correct threshold >= 7.0."""
+        """Hindi/Hinglish technical explanations receive concept credit."""
         question = {
             "qid": "q_test_2",
             "text": "Explain deadlock and its prevention in operating systems.",
@@ -67,20 +67,20 @@ class TestStateIsolationAndPromptFidelity(unittest.TestCase):
         result = _keyword_grade(question, hinglish_ans)
         self.assertGreaterEqual(result.get("score", 0), 6.0, "Hinglish answer hitting key points must score >= 6.0")
 
-    def test_lenient_fallback_heuristic_floor(self):
-        """Fix B invariant: 25+ words containing two or more key-point stems must floor at 3.0 with source='heuristic'."""
+    def test_long_answer_with_partial_key_point_tokens_does_not_get_bonus(self):
+        """A long answer that omits key concepts must not receive marks for length or token fragments."""
         question = {
             "qid": "q_test_3",
             "text": "Explain normalisation in database management.",
             "key_points": ["redundancy reduction", "functional dependency", "anomaly prevention"]
         }
         verbose_partial = (
-            "Well in my understanding of data management we try to reduce redundancy in tables and examine "
-            "every dependency between columns carefully so that insertion and update operations remain consistent across schemas."
+            "The words redundancy, functional, and anomaly appear in this long answer, but none of those "
+            "fragments is explained as a normalization concept. " * 4
         )
         result = _keyword_grade(question, verbose_partial)
-        self.assertGreaterEqual(result.get("score", 0), 3.0, "Verbose answer with partial stems must floor at 3.0")
-        self.assertEqual(result.get("source"), "heuristic", "Fallback floor must be marked with source: heuristic")
+        self.assertEqual(result.get("score"), 0.0, "Partial token overlap must not count as a demonstrated key concept")
+        self.assertEqual(result.get("verdict"), "wrong")
 
     def test_prompt_aware_fallback_generation(self):
         """Fix C invariant: offline fallback must extract keywords from host_prompt and NOT return hardcoded legacy topic."""
@@ -116,4 +116,3 @@ class TestStateIsolationAndPromptFidelity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

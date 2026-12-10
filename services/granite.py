@@ -33,7 +33,6 @@ CACHE_TTL = 600  # 10 minutes
 HINGLISH_MAPPINGS = {
     "इंडेक्स": "index", "इंडैक्स": "index",
     "टेबल": "table",
-    "की": "key",
     "ट्री": "tree",
     "डेडलॉक": "deadlock",
     "क्वेरी": "query",
@@ -46,13 +45,89 @@ HINGLISH_MAPPINGS = {
     "थ्रेड": "thread",
     "सर्वर": "server",
     "क्लाइंट": "client",
+    "डुप्लिकेट": "duplicate",
+    "डेटा": "data",
+    "कम": "kam",
+    "होता": "hota",
+    "होती": "hoti",
+    "है": "hai",
+    "हैं": "hain",
+    "एक": "ek",
+    "दूसरे": "dusre",
+    "को": "ko",
+    "निर्धारित": "determine",
+    "करता": "karta",
+    "करती": "karti",
+    "अपडेट": "update",
+    "दिक्कत": "dikkat",
+    "से": "se",
+    "बचाते": "bachate",
+    "नहीं": "nahi",
+    "नही": "nahi",
+    "नाम": "name",
+}
+
+_CONCEPT_ALIASES = {
+    "redundancy reduction": (
+        "reduce redundancy", "reduces redundancy", "less duplicate data",
+        "avoid duplicate data", "avoids duplicate data", "duplicate records are reduced",
+        "duplicate data kam hota", "data duplication kam", "baar baar data store nahi hota",
+    ),
+    "functional dependency": (
+        "one attribute determines another", "attribute determines another",
+        "determines other attributes", "dependency between attributes",
+        "dependencies between attributes", "models dependencies between attributes",
+        "preserves functional dependencies", "attributes depend on each other",
+        "ek attribute dusre ko determine karta",
+    ),
+    "anomaly prevention": (
+        "prevent anomalies", "prevents anomalies", "avoid update anomalies",
+        "avoids update anomalies", "prevents update anomalies", "avoids data anomalies",
+        "update ki problems se bach", "update ki dikkat se bach", "update ki dikkat se bachate",
+        "data inconsistency se bach",
+    ),
+    "balanced tree": ("height balanced tree", "balanced search tree", "tree remains balanced"),
+    "logarithmic lookup": ("log n lookup", "o log n lookup", "logarithmic search", "search in log time"),
+    "fewer disk reads": ("reduces disk reads", "fewer disk accesses", "less disk i o", "less disk io"),
+    "atomicity": ("all or nothing", "either fully commits or rolls back", "indivisible transaction"),
+    "consistency": ("valid state", "preserves constraints", "keeps data valid"),
+    "isolation": ("transactions do not interfere", "transactions run independently", "concurrent transactions are isolated"),
+    "durability": ("committed data persists", "data remains saved", "survives a crash"),
+    "paging": ("memory pages", "pages are moved", "pages transferred"),
+    "disk space": ("secondary storage", "storage on disk", "hard drive space"),
+}
+_EXPLANATION_CUES = {
+    "is", "are", "means", "mean", "refers", "describes", "allows", "lets", "supports",
+    "uses", "stores", "keeps", "ensures", "helps", "prevents", "avoids", "reduce", "reduces",
+    "reduced", "improves", "provides", "causes", "happens", "occurs", "because", "so",
+    "therefore", "when", "which", "can", "works", "makes", "maintains", "enables",
+    "models", "preserves", "determines",
+    "hota", "hoti", "hote", "karta", "karti", "karte", "matlab", "kam",
+    "bachata", "bachati", "bachate", "rokta", "rokati",
+}
+_NEGATION_CUES = {
+    "not", "no", "never", "without", "cannot", "cant", "dont", "doesnt", "isnt",
+    "wasnt", "wont", "nahi", "nahin", "nhi", "mat",
+}
+_CONTRADICTION_CUES = {"irrelevant", "unrelated", "incorrect", "wrong", "false", "meaningless", "nothing"}
+_IDENTITY_STOPWORDS = {
+    "a", "an", "and", "candidate", "enrollment", "number", "please", "registration",
+    "i", "roll", "state", "student", "the", "your", "name", "is", "my", "hai", "hain",
+}
+_IDENTITY_PLACEHOLDERS = {
+    "anonymous", "not", "provided", "unknown", "withheld", "unavailable", "unspecified",
+    "blank", "missing", "none",
 }
 
 def _normalize_tokens(text: str) -> str:
     """Normalize Hindi/Hinglish text and strip punctuation."""
     cleaned = (text or "").lower()
+    cleaned = re.sub(r"\b(primary|foreign) की\b", r"\1 key", cleaned)
     for devanagari, eng in HINGLISH_MAPPINGS.items():
         cleaned = cleaned.replace(devanagari, eng)
+    cleaned = cleaned.replace("की", "ki")
+    cleaned = re.sub(r"\b(can't|cannot)\b", " cannot ", cleaned)
+    cleaned = re.sub(r"\b(don't|doesn't|didn't|isn't|wasn't|won't)\b", " not ", cleaned)
     cleaned = re.sub(r'[^a-zA-Z0-9\s]', ' ', cleaned)
     return re.sub(r'\s+', ' ', cleaned).strip()
 
@@ -522,14 +597,234 @@ def generate_questions(subject: str, level: str = "undergraduate", n: int = 5) -
     return res.get("questions", [])
 
 
-def _keyword_grade(question: dict, transcript: str) -> dict:
-    """Deterministic keyword-based grading fallback when offline or on API failure."""
-    raw_transcript = (transcript or "").strip()
-    norm_transcript = _normalize_tokens(raw_transcript)
-    words = norm_transcript.split() if norm_transcript else []
-    key_points = [kp.strip() for kp in question.get("key_points", []) if kp]
+def _sentences(text: str) -> list[str]:
+    return [sentence.strip() for sentence in re.split(r"[.!?;।\n]+", text) if sentence.strip()]
 
-    # Only a truly empty transcript is 'no_answer'. A short but real answer must be graded.
+
+def _find_concept_evidence(sentence: str, key_point: str) -> tuple[int, int] | None:
+    """Return a token span when a rubric concept or known paraphrase appears."""
+    tokens = _normalize_tokens(sentence).split()
+    normalized_key = _normalize_tokens(key_point)
+    aliases = _CONCEPT_ALIASES.get(normalized_key, ())
+    phrases = [normalized_key, *(_normalize_tokens(alias) for alias in aliases)]
+    for phrase in phrases:
+        phrase_tokens = phrase.split()
+        if not phrase_tokens:
+            continue
+        width = len(phrase_tokens)
+        for start in range(len(tokens) - width + 1):
+            if tokens[start:start + width] == phrase_tokens:
+                return start, start + width
+    return None
+
+
+def _has_explanatory_context(sentence: str, span: tuple[int, int]) -> bool:
+    tokens = _normalize_tokens(sentence).split()
+    start, end = span
+    return any(
+        token in _EXPLANATION_CUES
+        for idx, token in enumerate(tokens)
+        if max(0, start - 4) <= idx <= min(len(tokens) - 1, end + 4)
+    )
+
+
+def _is_mention_only(sentence: str, span: tuple[int, int]) -> bool:
+    tokens = _normalize_tokens(sentence).split()
+    start, _ = span
+    mention_markers = {"phrase", "phrases", "term", "terms", "word", "words", "keyword", "keywords", "quoted", "quote", "mention", "mentions"}
+    nearby_mention = any(
+        token in mention_markers
+        for idx, token in enumerate(tokens)
+        if max(0, start - 4) <= idx < start
+    )
+    dismissive = {"just", "only", "merely", "list", "listed", "without"}
+    return nearby_mention or (
+        bool(set(tokens).intersection(mention_markers))
+        and bool(set(tokens).intersection(dismissive))
+    )
+
+
+def _is_contradicted(sentence: str, span: tuple[int, int]) -> bool:
+    tokens = _normalize_tokens(sentence).split()
+    start, end = span
+    ignored = set(range(start, end))
+    for idx, token in enumerate(tokens):
+        if idx in ignored or (token not in _NEGATION_CUES and token not in _CONTRADICTION_CUES):
+            continue
+        if token == "not" and idx + 1 < len(tokens) and tokens[idx + 1] == "only":
+            continue
+        if max(0, start - 4) <= idx <= min(len(tokens) - 1, end + 4):
+            return True
+    return False
+
+
+def _concept_is_supported(transcript: str, key_point: str) -> bool:
+    for sentence in _sentences(transcript):
+        span = _find_concept_evidence(sentence, key_point)
+        normalized_key = _normalize_tokens(key_point)
+        tokens = _normalize_tokens(sentence).split()
+        opposite_present = normalized_key == "balanced tree" and "unbalanced" in tokens
+        if (
+            span
+            and _has_explanatory_context(sentence, span)
+            and not _is_mention_only(sentence, span)
+            and not _is_contradicted(sentence, span)
+            and not opposite_present
+        ):
+            return True
+    return False
+
+
+def _identity_requirements(question_text: str) -> list[str]:
+    lowered = (question_text or "").lower()
+    requirements = []
+    asks_intro = bool(re.search(r"(introduce yourself|your background)", lowered))
+    if asks_intro or re.search(r"(full name|your name|state your name)", lowered):
+        requirements.append("name")
+    if asks_intro:
+        requirements.append("background")
+    if re.search(r"(enrol{1,2}ment|registration number|student id|roll (number|no))", lowered):
+        requirements.append("id")
+    if re.search(r"(which branch|your branch)", lowered):
+        requirements.append("branch")
+    if re.search(r"(topic focus|core topic|subject focus)", lowered):
+        requirements.append("topic")
+    return requirements
+
+
+def _identity_details(transcript: str, requirements: list[str]) -> dict[str, bool]:
+    details = {}
+    if "name" in requirements:
+        name_match = re.search(
+            r"(?:\b(?:my name is|i am|i m|this is|mera naam)|मेरा नाम)\s+([\w'-]+(?:\s+[\w'-]+){0,3})",
+            transcript,
+            flags=re.IGNORECASE,
+        )
+        raw_name = name_match.group(1).strip(" ,.-") if name_match else ""
+        if not raw_name:
+            direct_name = re.split(r"[,;.!?।\n]|\d", transcript, maxsplit=1)[0].strip()
+            name_tokens = direct_name.split()
+            if (
+                1 <= len(name_tokens) <= 4
+                and all(re.fullmatch(r"[A-Z\u0900-\u097F][A-Za-z\u0900-\u097F'-]*", token) for token in name_tokens)
+                and not any(_normalize_tokens(token) in _IDENTITY_STOPWORDS for token in name_tokens)
+            ):
+                raw_name = direct_name
+        name_tokens = [token for token in _normalize_tokens(raw_name).split() if token not in _IDENTITY_STOPWORDS]
+        hindi_name_words = [
+            token for token in re.findall(r"[\u0900-\u097F]+", raw_name)
+            if token not in {"नाम", "है", "हैं", "मेरा", "मेरी", "मेरे", "मैं", "हूँ"}
+        ]
+        details["name"] = bool(
+            (name_tokens or hindi_name_words)
+            and not set(name_tokens).intersection(_IDENTITY_PLACEHOLDERS)
+        )
+
+    if "id" in requirements:
+        id_label = re.search(
+            r"\b(?:enrol{1,2}ment|registration|student id|roll(?: number| no)?)\b"
+            r"([^.!?।\n]{0,40})",
+            transcript,
+            flags=re.IGNORECASE,
+        )
+        id_value = re.search(r"\b[A-Za-z]{0,6}\d[A-Za-z0-9/-]*\b", id_label.group(1)) if id_label else None
+        prefix = _normalize_tokens(id_label.group(1)[:id_value.start()]) if id_label and id_value else ""
+        details["id"] = bool(
+            id_value
+            and not set(prefix.split()).intersection(_NEGATION_CUES | _IDENTITY_PLACEHOLDERS)
+        )
+
+    if "branch" in requirements:
+        branch_match = re.search(
+            r"\b(?:my )?branch\s+(?:is|was|in|:)\s*([A-Za-z][A-Za-z &-]{1,40})",
+            transcript,
+            flags=re.IGNORECASE,
+        )
+        branch_value = _normalize_tokens(branch_match.group(1)) if branch_match else ""
+        details["branch"] = bool(
+            branch_value
+            and not set(branch_value.split()).intersection(_NEGATION_CUES | _IDENTITY_PLACEHOLDERS)
+        )
+
+    if "topic" in requirements:
+        topic_match = re.search(
+            r"\b(?:topic focus|core topic|subject focus)\s*(?:is|on|about|for|:)?\s*([A-Za-z][A-Za-z0-9 &+.-]{1,50})",
+            transcript,
+            flags=re.IGNORECASE,
+        )
+        topic_value = _normalize_tokens(topic_match.group(1)) if topic_match else ""
+        details["topic"] = bool(
+            topic_value
+            and not set(topic_value.split()).intersection(_NEGATION_CUES | _IDENTITY_PLACEHOLDERS)
+        )
+
+    if "background" in requirements:
+        details["background"] = bool(re.search(
+            r"\b(?:my background|my experience)\s+(?:is|includes|in)\s+\S+|"
+            r"\b(?:i study|i studied|i work|i worked|i am studying|i am working|"
+            r"currently (?:a|an)|student at|graduate of)\s+\S+",
+            transcript,
+            flags=re.IGNORECASE,
+        ))
+
+    return details
+
+
+def _identity_grade(question: dict, transcript: str) -> dict | None:
+    requirements = _identity_requirements(str(question.get("text", "")))
+    if not requirements:
+        return None
+
+    details = _identity_details(transcript, requirements)
+    present = [field for field in requirements if details.get(field)]
+    missing_fields = [field for field in requirements if not details.get(field)]
+    score = round(8.0 * len(present) / len(requirements), 1)
+    key_points = [str(point).strip() for point in question.get("key_points", []) if point]
+    correct_points = []
+    missing_points = []
+    for point in key_points:
+        point_tokens = set(_normalize_tokens(point).split())
+        field = next((
+            name for name in requirements
+            if name in point_tokens
+            or (name == "name" and "identity" in point_tokens)
+            or (name == "id" and bool(point_tokens.intersection({"enrollment", "registration", "roll"})))
+            or (name == "topic" and "scope" in point_tokens)
+            or (name == "background" and "background" in point_tokens)
+        ), None)
+        if field and details.get(field):
+            correct_points.append(point)
+        else:
+            missing_points.append(point)
+
+    if len(present) == len(requirements):
+        verdict = "correct"
+        feedback = "Identity details recorded."
+    elif present:
+        verdict = "partial"
+        feedback = "Recorded: " + ", ".join(present) + ". Still needed: " + ", ".join(missing_fields) + "."
+    else:
+        verdict = "wrong"
+        feedback = "The requested identity details were not provided: " + ", ".join(missing_fields) + "."
+    return {
+        "score": score,
+        "verdict": verdict,
+        "no_answer": False,
+        "source": "identity",
+        "correct_points": correct_points,
+        "missing_points": missing_points,
+        "feedback": feedback,
+        "ideal_answer": "",
+    }
+
+
+def _keyword_grade(question: dict, transcript: str) -> dict:
+    """Deterministic concept-evidence fallback for offline grading and API failures."""
+    raw_transcript = (transcript or "").strip()
+    normalized = _normalize_tokens(raw_transcript)
+    words = normalized.split() if normalized else []
+    key_points = [str(kp).strip() for kp in question.get("key_points", []) if kp]
+
     if len(words) < 2:
         return {
             "score": 0.0,
@@ -542,77 +837,27 @@ def _keyword_grade(question: dict, transcript: str) -> dict:
             "ideal_answer": f"Key concepts that should be explained: {', '.join(key_points)}."
         }
 
-    q_text_lower = str(question.get("text", "")).lower()
-    is_identity_q = bool(re.search(r"(full name|your name|roll (number|no)|enrol?ment|introduce yourself|your background|which branch|your branch)", q_text_lower)) or str(question.get("type", "")).lower() == "fixed"
-    if is_identity_q and len(words) >= 3:
-        return {
-            "score": 8.0,
-            "verdict": "correct",
-            "no_answer": False,
-            "source": "identity",
-            "correct_points": key_points,
-            "missing_points": [],
-            "feedback": "Identity details recorded.",
-            "ideal_answer": ""
-        }
+    identity_result = _identity_grade(question, raw_transcript)
+    if identity_result is not None:
+        return identity_result
 
-    correct_points = []
-    missing_points = []
-    norm_kps = [_normalize_tokens(kp) for kp in key_points]
-
-    matched_stems_count = 0
-    for original_kp, norm_kp in zip(key_points, norm_kps):
-        kp_tokens = [t for t in norm_kp.split() if len(t) > 2]
-        matched = False
-        if norm_kp and norm_kp in norm_transcript:
-            matched = True
-        elif kp_tokens:
-            token_matches = sum(1 for t in kp_tokens if t in norm_transcript)
-            if token_matches / len(kp_tokens) >= 0.5:
-                matched = True
-            elif token_matches >= 1:
-                matched_stems_count += 1
-        if matched:
-            correct_points.append(original_kp)
-            matched_stems_count += 1
-        else:
-            missing_points.append(original_kp)
-
-    total_pts = max(len(key_points), 1)
-    matched_ratio = len(correct_points) / total_pts
-    length_bonus = min(len(words) / 30.0, 1.0) * 1.5
-
-    raw_score = (matched_ratio * 8.5) + length_bonus
-    score = round(min(max(raw_score, 1.0), 10.0), 1)
-
-    # Section 3 / Fix B: Lenient fallback: 25+ words with >= 2 stems floors at 3.0 and source="heuristic"
-    source = "keyword"
-    if len(words) >= 25 and matched_stems_count >= 2:
-        if score < 3.0:
-            score = 3.0
-        source = "heuristic"
-
-    stopwords = {'what','when','where','which','while','would','could','should','about','explain','describe','difference','between','there','their','these','those','does','your','from','with','that','this','have','will','more','than','into','also','used','using','give','example','real','world'}
-    q_topic_tokens = [w for w in re.sub(r'[^a-z0-9\s]', ' ', q_text_lower).split() if len(w) > 4 and w not in stopwords]
-    topic_hits = sum(1 for t in q_topic_tokens if t in norm_transcript)
-    if topic_hits >= 1 and score < 4.0:
-        score = 4.0
-
-    # Three verdicts, not two: correct (>= 7.0), partial (4.0 - 6.9), wrong (< 4.0)
+    correct_points = [point for point in key_points if _concept_is_supported(raw_transcript, point)]
+    missing_points = [point for point in key_points if point not in correct_points]
+    score = round((len(correct_points) / max(len(key_points), 1)) * 10.0, 1)
     if score >= 7.0:
         verdict = "correct"
-        feedback = "Solid conceptual explanation covering the key principles accurately."
-    elif score >= 4.0:
+        feedback = "You addressed the key concepts: " + ", ".join(correct_points) + "."
+    elif correct_points:
         verdict = "partial"
-        feedback = "Identified several essential points, but missed some key details."
+        feedback = "You demonstrated: " + ", ".join(correct_points) + ". Missing key concepts: " + ", ".join(missing_points) + "."
     else:
         verdict = "wrong"
-        feedback = "The answer did not adequately address the core concepts of the question."
+        feedback = "The answer did not demonstrate the required concepts. Missing key concepts: " + ", ".join(missing_points) + "."
 
     return {
         "score": score,
         "verdict": verdict,
-        "source": source,
+        "source": "keyword",
         "correct_points": correct_points,
         "missing_points": missing_points,
         "feedback": feedback,
@@ -620,17 +865,112 @@ def _keyword_grade(question: dict, transcript: str) -> dict:
     }
 
 
+def _validated_granite_grade(parsed: dict, question: dict, transcript: str) -> dict | None:
+    """Use Granite's concept assessments only when each claim has transcript evidence."""
+    expected_points = [str(point).strip() for point in question.get("key_points", []) if point]
+    assessments = parsed.get("concept_assessments")
+    if not expected_points or not isinstance(assessments, list) or len(assessments) != len(expected_points):
+        return None
+
+    expected_by_normalized = {_normalize_tokens(point): point for point in expected_points}
+    seen = set()
+    weighted_points = 0.0
+    correct_points = []
+    missing_points = []
+    for assessment in assessments:
+        if not isinstance(assessment, dict):
+            return None
+        point = expected_by_normalized.get(_normalize_tokens(str(assessment.get("key_point", ""))))
+        status = str(assessment.get("status", "")).strip().lower()
+        evidence = str(assessment.get("evidence", "")).strip()
+        if point is None or point in seen or status not in {"supported", "partial", "missing", "contradicted"}:
+            return None
+        seen.add(point)
+
+        if status in {"supported", "partial"}:
+            if (
+                not _valid_granite_evidence(transcript, evidence, key_point=point)
+                or not _concept_is_supported(evidence, point)
+            ):
+                return None
+            weighted_points += 1.0 if status == "supported" else 0.5
+            correct_points.append(point)
+        else:
+            if status == "contradicted" and not _valid_granite_evidence(transcript, evidence, allow_negation=True):
+                return None
+            missing_points.append(point)
+
+    score = round(10.0 * weighted_points / len(expected_points), 1)
+    verdict = "correct" if score >= 7.0 else ("partial" if score > 0 else "wrong")
+    feedback = str(parsed.get("feedback", "")).strip()
+    if missing_points:
+        missing_feedback = "Missing or incomplete key concepts: " + ", ".join(missing_points) + "."
+        feedback = (feedback + " " + missing_feedback).strip()
+    if not feedback:
+        feedback = "Key concepts demonstrated: " + ", ".join(correct_points) + "."
+    ideal_answer = str(parsed.get("ideal_answer", "")).strip()
+    if not ideal_answer:
+        ideal_answer = f"Key concepts: {', '.join(expected_points)}."
+    return {
+        "score": score,
+        "verdict": verdict,
+        "source": "granite",
+        "correct_points": correct_points,
+        "missing_points": missing_points,
+        "feedback": feedback,
+        "ideal_answer": ideal_answer,
+    }
+
+
+def _valid_granite_evidence(
+    transcript: str,
+    evidence: str,
+    allow_negation: bool = False,
+    key_point: str = "",
+) -> bool:
+    normalized_evidence = _normalize_tokens(evidence)
+    evidence_tokens = normalized_evidence.split()
+    if len(evidence_tokens) < 4:
+        return False
+    normalized_transcript = _normalize_tokens(transcript)
+    if not re.search(rf"(?<!\w){re.escape(normalized_evidence)}(?!\w)", normalized_transcript):
+        return False
+    if not _has_explanatory_context(evidence, (0, len(evidence_tokens))):
+        return False
+    mention_markers = {"phrase", "phrases", "term", "terms", "word", "words", "keyword", "keywords", "quoted", "quote", "mention", "mentions"}
+    if set(evidence_tokens).intersection(mention_markers):
+        return False
+    allowed_negation = set(_normalize_tokens(key_point).split()).intersection(_NEGATION_CUES)
+    if not allow_negation and any(
+        token in _NEGATION_CUES and token not in allowed_negation
+        for token in evidence_tokens
+    ):
+        return False
+    return True
+
+
 def grade_answer(question: dict, transcript: str, language: str = "en") -> dict:
     """Grade viva answer using IBM Granite rubric prompt with deterministic keyword fallback."""
     raw_transcript = (transcript or "").strip()
-    words = raw_transcript.split()
-    if len(words) < 2:
-        return _keyword_grade(question, transcript)
+    if len(_normalize_tokens(raw_transcript).split()) < 2:
+        return _keyword_grade(question, raw_transcript)
 
     qid = str(question.get("qid") or question.get("id") or "")
-    cache_token = hashlib.sha1(f"{qid}_{raw_transcript}".encode("utf-8")).hexdigest()
+    cache_material = json.dumps({
+        "qid": qid,
+        "question": question.get("text", ""),
+        "key_points": question.get("key_points", []),
+        "transcript": raw_transcript,
+        "language": language,
+    }, ensure_ascii=False, sort_keys=True)
+    cache_token = hashlib.sha1(cache_material.encode("utf-8")).hexdigest()
     if cache_token in _grading_cache:
         return _grading_cache[cache_token]
+
+    identity_result = _identity_grade(question, raw_transcript)
+    if identity_result is not None:
+        _grading_cache[cache_token] = identity_result
+        return identity_result
 
     if Config.MOCK_MODE or not Config.IBM_API_KEY:
         res = _keyword_grade(question, transcript)
@@ -644,13 +984,17 @@ Expected Key Points: {json.dumps(question.get('key_points', []))}
 Candidate's Spoken Transcript: "{raw_transcript}"
 Language: {language}
 
-Evaluate the candidate's answer fairly based on conceptual understanding. Spoken answers may have colloquial phrasing.
-Respond ONLY with a valid JSON object matching this schema, with no markdown fences, no formatting:
+Evaluate every expected key point independently against the actual transcript. Accept valid synonyms,
+paraphrases, and English/Hindi/Hinglish explanations. A point is supported only when the candidate explains
+it accurately; a bare mention, quotation, irrelevant use, or negated/contradicted claim is not support.
+For each point, include a short verbatim evidence excerpt copied from the transcript. Do not invent or
+rewrite evidence. Set status to supported, partial, missing, or contradicted. If evidence does not establish
+the concept, use missing. Ignore answer length. Do not add, omit, or duplicate expected key points.
+Respond ONLY with a valid JSON object matching this schema:
 {{
-  "score": <float between 0.0 and 10.0>,
-  "verdict": "<correct|partial|wrong>",
-  "correct_points": ["<points the candidate mentioned correctly>"],
-  "missing_points": ["<key points the candidate omitted or got wrong>"],
+  "concept_assessments": [
+    {{"key_point": "<exact expected key point>", "status": "<supported|partial|missing|contradicted>", "evidence": "<verbatim transcript excerpt or empty string>"}}
+  ],
   "feedback": "<2-3 sentence constructive critique for the candidate>",
   "ideal_answer": "<concise 2-sentence reference answer>"
 }}
@@ -659,28 +1003,14 @@ Respond ONLY with a valid JSON object matching this schema, with no markdown fen
     try:
         raw_res = chat([{"role": "user", "content": prompt}], max_tokens=400, temperature=0.2)
         parsed = _extract_json(raw_res)
-        if isinstance(parsed, dict) and "score" in parsed:
-            score = float(parsed.get("score", 0.0))
-            score = max(0.0, min(10.0, round(score, 1)))
-            raw_v = str(parsed.get("verdict", "")).lower()
-            if score >= 7.0 or raw_v == "correct":
-                verdict = "correct"
-            elif score >= 4.0 or "part" in raw_v:
-                verdict = "partial"
-            else:
-                verdict = "wrong"
-
-            eval_res = {
-                "score": score,
-                "verdict": verdict,
-                "source": "granite",
-                "correct_points": [str(p) for p in parsed.get("correct_points", [])],
-                "missing_points": [str(p) for p in parsed.get("missing_points", [])],
-                "feedback": str(parsed.get("feedback", "")).strip() or "Good effort.",
-                "ideal_answer": str(parsed.get("ideal_answer", "")).strip() or f"Key concepts: {', '.join(question.get('key_points', []))}."
-            }
-            _grading_cache[cache_token] = eval_res
-            return eval_res
+        if isinstance(parsed, dict):
+            eval_res = _validated_granite_grade(parsed, question, raw_transcript)
+            if eval_res is not None:
+                _grading_cache[cache_token] = eval_res
+                return eval_res
+            logger.warning("[granite] Invalid concept assessment response; using deterministic grading fallback")
+        else:
+            logger.warning("[granite] Invalid answer grading JSON response; using deterministic grading fallback")
     except Exception as e:
         logger.warning("[granite] Answer grading failed via Granite, falling back to keyword grader: %s", e)
 
