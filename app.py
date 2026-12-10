@@ -25,7 +25,7 @@ import os
 import random
 import string
 import uuid
-from flask import Flask, jsonify, request, send_from_directory, send_file
+from flask import Flask, jsonify, redirect, request, send_from_directory, send_file
 from config import Config
 from services.fluency import analyze_fluency
 from services.granite import (
@@ -111,7 +111,7 @@ def _get_or_synthesize_audio(text: str, language: str) -> tuple[str, str]:
 
 @app.route("/")
 def index():
-    return send_from_directory("static", "index.html")
+    return redirect("/static/index.html")
 
 
 @app.route("/join")

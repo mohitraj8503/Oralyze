@@ -6,6 +6,8 @@ import hashlib
 import importlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import types
 import unittest
@@ -263,6 +265,350 @@ class TestAdaptiveProbing(unittest.TestCase):
         self.assertEqual(probe["bloom"], "analyse")
         self.assertIn("index", probe["text"].lower())
         self.assertGreater(len(probe["key_points"]), 0)
+
+
+class TestAnswerGrading(unittest.TestCase):
+
+    def setUp(self):
+        from services.granite import _grading_cache
+        _grading_cache.clear()
+        self.question = {
+            "qid": "grading-accuracy-test",
+            "text": "Explain database indexing.",
+            "key_points": ["balanced tree", "logarithmic lookup", "fewer disk reads"]
+        }
+
+    def test_correct_answer_gets_marks_for_all_key_concepts(self):
+        from services.granite import _keyword_grade
+
+        result = _keyword_grade(
+            self.question,
+            "A balanced tree supports logarithmic lookup and can lead to fewer disk reads."
+        )
+
+        self.assertEqual(result["verdict"], "correct")
+        self.assertEqual(result["score"], 10.0)
+        self.assertEqual(len(result["correct_points"]), 3)
+        self.assertEqual(result["missing_points"], [])
+
+    def test_correct_paraphrases_receive_credit(self):
+        from services.granite import _keyword_grade
+
+        question = {
+            "text": "Explain database normalization.",
+            "key_points": ["redundancy reduction", "functional dependency", "anomaly prevention"]
+        }
+        result = _keyword_grade(
+            question,
+            "Normalization avoids duplicate data, models dependencies between attributes, and prevents update anomalies."
+        )
+
+        self.assertEqual(result["verdict"], "correct")
+        self.assertEqual(result["score"], 10.0)
+        self.assertEqual(result["missing_points"], [])
+
+    def test_partially_correct_answer_gets_partial_marks_and_specific_feedback(self):
+        from services.granite import _keyword_grade
+
+        result = _keyword_grade(self.question, "A balanced tree helps organize the index.")
+
+        self.assertEqual(result["verdict"], "partial")
+        self.assertGreater(result["score"], 0)
+        self.assertEqual(result["correct_points"], ["balanced tree"])
+        self.assertEqual(result["missing_points"], ["logarithmic lookup", "fewer disk reads"])
+        self.assertIn("logarithmic lookup", result["feedback"])
+        self.assertIn("fewer disk reads", result["feedback"])
+
+    def test_irrelevant_answer_is_wrong(self):
+        from services.granite import _keyword_grade
+
+        result = _keyword_grade(self.question, "I enjoy music and went to the park yesterday.")
+
+        self.assertEqual(result["verdict"], "wrong")
+        self.assertEqual(result["score"], 0.0)
+
+    def test_long_irrelevant_answer_does_not_get_marks_from_length_or_topic_words(self):
+        from services.granite import _keyword_grade
+
+        transcript = (
+            "Database indexing is an important database topic. " * 20
+        )
+        result = _keyword_grade(self.question, transcript)
+
+        self.assertEqual(result["verdict"], "wrong")
+        self.assertEqual(result["score"], 0.0)
+        self.assertEqual(result["correct_points"], [])
+        self.assertEqual(len(result["missing_points"]), 3)
+
+    def test_long_answer_listing_key_terms_without_explanation_gets_no_marks(self):
+        from services.granite import _keyword_grade
+
+        transcript = (
+            "The keywords balanced tree, logarithmic lookup, and fewer disk reads were listed "
+            "without any explanation. " * 12
+        )
+        result = _keyword_grade(self.question, transcript)
+
+        self.assertEqual(result["verdict"], "wrong")
+        self.assertEqual(result["score"], 0.0)
+        self.assertEqual(result["correct_points"], [])
+
+    def test_negated_key_concepts_are_not_credited(self):
+        from services.granite import _keyword_grade
+
+        result = _keyword_grade(
+            {
+                **self.question,
+                "key_points": ["redundancy reduction", "functional dependency", "anomaly prevention"]
+            },
+            "Normalization does not reduce redundancy, has no functional dependency, and provides no anomaly prevention."
+        )
+
+        self.assertEqual(result["verdict"], "wrong")
+        self.assertEqual(result["score"], 0.0)
+        self.assertEqual(result["correct_points"], [])
+        self.assertEqual(len(result["missing_points"]), 3)
+
+    def test_explicitly_contradicted_concept_is_not_credited(self):
+        from services.granite import _keyword_grade
+
+        result = _keyword_grade(
+            self.question,
+            "A balanced tree is irrelevant to indexing and an unbalanced tree is used instead."
+        )
+
+        self.assertEqual(result["verdict"], "wrong")
+        self.assertEqual(result["score"], 0.0)
+        self.assertEqual(result["missing_points"], self.question["key_points"])
+
+    def test_hinglish_paraphrase_receives_concept_credit(self):
+        from services.granite import _keyword_grade
+
+        question = {
+            "text": "Explain database normalization.",
+            "key_points": ["redundancy reduction", "functional dependency", "anomaly prevention"]
+        }
+        answers = [
+            "Normalization mein duplicate data kam hota hai, ek attribute dusre ko determine karta hai, "
+            "aur update ki dikkat se bachate hain.",
+            "Normalization में duplicate data कम होता है, एक attribute दूसरे को निर्धारित करता है "
+            "और update की दिक्कत से बचाते हैं.",
+        ]
+        for answer in answers:
+            with self.subTest(answer=answer):
+                result = _keyword_grade(question, answer)
+                self.assertEqual(result["verdict"], "correct")
+                self.assertEqual(result["score"], 10.0)
+
+    def test_non_identity_fixed_question_is_not_automatically_correct(self):
+        from services.granite import _keyword_grade
+
+        question = {
+            **self.question,
+            "text": "Introduce your semester coursework project.",
+            "type": "FIXED"
+        }
+        result = _keyword_grade(question, "This answer is completely unrelated.")
+
+        self.assertEqual(result["verdict"], "wrong")
+        self.assertEqual(result["score"], 0.0)
+
+    def test_irrelevant_answer_to_identity_question_is_not_automatically_correct(self):
+        from services.granite import _keyword_grade
+
+        question = {
+            "text": "Please state your full name and enrollment number.",
+            "type": "FIXED",
+            "key_points": ["candidate identity", "enrollment id"]
+        }
+        result = _keyword_grade(question, "The database query returns several rows.")
+
+        self.assertEqual(result["verdict"], "wrong")
+        self.assertEqual(result["score"], 0.0)
+
+    def test_granite_score_and_verdict_are_derived_from_validated_assessments(self):
+        import services.granite as granite
+
+        evidence = "A balanced tree supports logarithmic lookup and reduces disk reads."
+        response = json.dumps({
+            "score": 0.0,
+            "verdict": "wrong",
+            "concept_assessments": [
+                {"key_point": point, "status": "supported", "evidence": evidence}
+                for point in self.question["key_points"]
+            ],
+            "feedback": "All key concepts are demonstrated.",
+            "ideal_answer": "The answer describes a balanced tree and its lookup benefits."
+        })
+        with patch.object(granite.Config, "MOCK_MODE", False), \
+                patch.object(granite.Config, "IBM_API_KEY", "test-key"), \
+                patch.object(granite, "chat", return_value=response) as chat:
+            result = granite.grade_answer(self.question, evidence)
+
+        self.assertEqual(result["score"], 10.0)
+        self.assertEqual(result["verdict"], "correct")
+        self.assertEqual(result["correct_points"], self.question["key_points"])
+        self.assertEqual(result["missing_points"], [])
+        chat.assert_called_once()
+
+    def test_granite_fabricated_evidence_falls_back_to_transcript_evaluation(self):
+        import services.granite as granite
+
+        response = json.dumps({
+            "concept_assessments": [
+                {"key_point": point, "status": "supported", "evidence": "A balanced tree supports logarithmic lookup and reduces disk reads."}
+                for point in self.question["key_points"]
+            ],
+            "feedback": "All concepts are present.",
+            "ideal_answer": "A complete answer."
+        })
+        transcript = "The keywords balanced tree, logarithmic lookup, and fewer disk reads were listed without explanation."
+        with patch.object(granite.Config, "MOCK_MODE", False), \
+                patch.object(granite.Config, "IBM_API_KEY", "test-key"), \
+                patch.object(granite, "chat", return_value=response):
+            result = granite.grade_answer(self.question, transcript)
+
+        self.assertEqual(result["verdict"], "wrong")
+        self.assertEqual(result["score"], 0.0)
+        self.assertEqual(result["source"], "keyword")
+
+    def test_granite_cannot_use_unrelated_explanation_as_concept_evidence(self):
+        import services.granite as granite
+
+        transcript = "A balanced tree is a search structure; it supports lookup and reduces disk reads."
+        response = json.dumps({
+            "concept_assessments": [
+                {"key_point": point, "status": "supported", "evidence": transcript}
+                for point in self.question["key_points"]
+            ],
+            "feedback": "All concepts are present.",
+            "ideal_answer": "A complete answer."
+        })
+        with patch.object(granite.Config, "MOCK_MODE", False), \
+                patch.object(granite.Config, "IBM_API_KEY", "test-key"), \
+                patch.object(granite, "chat", return_value=response):
+            result = granite.grade_answer(self.question, transcript)
+
+        self.assertEqual(result["source"], "keyword")
+        self.assertEqual(result["verdict"], "partial")
+        self.assertEqual(result["correct_points"], ["balanced tree", "fewer disk reads"])
+        self.assertEqual(result["missing_points"], ["logarithmic lookup"])
+
+    def test_identity_answer_requires_actual_name_id_and_topic_details(self):
+        from services.granite import _keyword_grade
+
+        question = {
+            "text": "State your full name, student registration number, and your core topic focus.",
+            "key_points": ["candidate identity", "enrollment id", "topic scope"]
+        }
+        answers = [
+            "My name is Ada Lovelace, registration number CS 2026 101, and my core topic is algorithms.",
+            "Ada Lovelace, registration number CS 2026 101, topic focus: algorithms.",
+            "मेरा नाम आर्या शर्मा है, registration number CS2026101, मेरा core topic algorithms है.",
+        ]
+        for answer in answers:
+            with self.subTest(answer=answer):
+                result = _keyword_grade(question, answer)
+                self.assertEqual(result["verdict"], "correct")
+                self.assertEqual(result["score"], 8.0)
+                self.assertEqual(result["missing_points"], [])
+
+    def test_identity_question_missing_requested_details_is_not_correct(self):
+        from services.granite import _keyword_grade
+
+        question = {
+            "text": "State your full name and enrollment number.",
+            "key_points": ["candidate identity", "enrollment id"]
+        }
+        for answer in (
+            "My name and enrollment number are not provided.",
+            "My name is enrollment number.",
+            "My name is unknown, enrollment number is not available but 2026101.",
+        ):
+            with self.subTest(answer=answer):
+                result = _keyword_grade(question, answer)
+                self.assertEqual(result["verdict"], "wrong")
+                self.assertEqual(result["score"], 0.0)
+                self.assertEqual(result["correct_points"], [])
+
+    def test_identity_answer_with_some_required_details_is_partial(self):
+        from services.granite import _keyword_grade
+
+        question = {
+            "text": "State your full name and enrollment number.",
+            "key_points": ["candidate identity", "enrollment id"]
+        }
+        result = _keyword_grade(question, "My name is Ada Lovelace.")
+
+        self.assertEqual(result["verdict"], "partial")
+        self.assertEqual(result["score"], 4.0)
+        self.assertEqual(result["correct_points"], ["candidate identity"])
+        self.assertEqual(result["missing_points"], ["enrollment id"])
+
+    def test_self_introduction_requires_background_not_only_name(self):
+        from services.granite import _keyword_grade
+
+        question = {
+            "text": "Please introduce yourself.",
+            "key_points": ["candidate identity", "background introduction"]
+        }
+        name_only = _keyword_grade(question, "My name is Ada Lovelace.")
+        complete = _keyword_grade(question, "My name is Ada Lovelace. I study computer science.")
+
+        self.assertEqual(name_only["verdict"], "partial")
+        self.assertEqual(name_only["missing_points"], ["background introduction"])
+        self.assertEqual(complete["verdict"], "correct")
+        self.assertEqual(complete["missing_points"], [])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for frontend parity test")
+    def test_frontend_and_backend_offline_grading_are_consistent(self):
+        from services.granite import _keyword_grade
+
+        cases = [
+            (self.question, "A balanced tree supports logarithmic lookup and reduces disk reads."),
+            (self.question, "A balanced tree supports the index."),
+            (self.question, "The keywords balanced tree, logarithmic lookup, and fewer disk reads were listed without explanation."),
+            (
+                {"text": "Explain normalization.", "key_points": ["redundancy reduction", "functional dependency", "anomaly prevention"]},
+                "Normalization mein duplicate data kam hota hai, ek attribute dusre ko determine karta hai, "
+                "aur update ki dikkat se bachate hain."
+            ),
+            (
+                {"text": "State your full name and enrollment number.", "key_points": ["candidate identity", "enrollment id"]},
+                "Ada Lovelace, enrollment number CS2026."
+            ),
+            (
+                {"text": "State your full name and enrollment number.", "key_points": ["candidate identity", "enrollment id"]},
+                "My name is unknown, enrollment number is not available but 2026101."
+            ),
+        ]
+        expected = [_keyword_grade(question, answer) for question, answer in cases]
+        payload = [{"question": question, "answer": answer} for question, answer in cases]
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        script = """
+          const fs = require('fs');
+          const vm = require('vm');
+          const context = { window: {} };
+          vm.runInNewContext(fs.readFileSync('static/js/grader.js', 'utf8'), context);
+          const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
+          console.log(JSON.stringify(cases.map(item =>
+            context.window.OralyzeGrader.gradeAnswer(item.question, item.answer)
+          )));
+        """
+        result = subprocess.run(
+            [shutil.which("node"), "-e", script],
+            input=json.dumps(payload, ensure_ascii=False),
+            text=True,
+            capture_output=True,
+            cwd=root,
+            check=True,
+        )
+        actual = json.loads(result.stdout)
+        for backend_result, frontend_result in zip(expected, actual):
+            self.assertEqual(frontend_result["score"], backend_result["score"])
+            self.assertEqual(frontend_result["verdict"], backend_result["verdict"])
+            self.assertEqual(frontend_result["correct_points"], backend_result["correct_points"])
+            self.assertEqual(frontend_result["missing_points"], backend_result["missing_points"])
 
 
 class TestScorecardBlueprintSchema(unittest.TestCase):
